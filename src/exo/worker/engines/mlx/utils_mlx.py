@@ -306,10 +306,19 @@ def apply_chat_template(
             {k: v for k, v in message.model_dump().items() if v is not None}  # type: ignore
         )
 
+    # Build template kwargs
+    template_kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": True,
+    }
+
+    # Pass tools if provided
+    if chat_task_data.tools:
+        template_kwargs["tools"] = chat_task_data.tools
+
     prompt: str = tokenizer.apply_chat_template(  # type: ignore
         formatted_messages,
-        tokenize=False,
-        add_generation_prompt=True,
+        **template_kwargs,
     )
 
     return prompt  # type: ignore
