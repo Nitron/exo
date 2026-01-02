@@ -1,5 +1,6 @@
 # Check tasks are complete before runner is ever ready.
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Callable
 
 import pytest
@@ -24,7 +25,6 @@ from exo.shared.types.tasks import (
     Task,
     TaskStatus,
 )
-from exo.shared.types.worker.runner_response import GenerationResponse
 from exo.shared.types.worker.runners import (
     RunnerConnected,
     RunnerConnecting,
@@ -61,6 +61,73 @@ def make_nothin[T, U, V](res: T) -> Callable[[], T]:
 
 
 nothin = make_nothin(None)
+
+
+@dataclass
+class FakeBatchResponse:
+    """Fake response from BatchGenerator.next()"""
+
+    uid: int
+    token: int
+    logprobs: object
+    finish_reason: str | None
+    prompt_cache: Callable[[], list[object]]
+
+
+class FakeBatchGenerator:
+    """Mock BatchGenerator for testing."""
+
+    def __init__(self, *args: object, **kwargs: object):
+        self._uid_counter = 0
+        self._pending: dict[int, int] = {}  # uid -> tokens_remaining
+        self.active_batch: bool = False
+
+    def insert(
+        self,
+        prompts: list[object],
+        max_tokens: list[int] | None = None,
+        caches: object = None,
+    ) -> list[int]:
+        uids = []
+        for i, _ in enumerate(prompts):
+            uid = self._uid_counter
+            self._uid_counter += 1
+            # Each request will generate 1 token then finish
+            self._pending[uid] = 1
+            uids.append(uid)
+        self.active_batch = len(self._pending) > 0
+        return uids
+
+    def next(self) -> list[FakeBatchResponse]:
+        responses = []
+        completed = []
+        for uid, remaining in self._pending.items():
+            # Generate one token per request
+            finish_reason = "stop" if remaining <= 1 else None
+            responses.append(
+                FakeBatchResponse(
+                    uid=uid,
+                    token=0,
+                    logprobs=None,
+                    finish_reason=finish_reason,
+                    prompt_cache=lambda: [],
+                )
+            )
+            if finish_reason:
+                completed.append(uid)
+            else:
+                self._pending[uid] = remaining - 1
+
+        for uid in completed:
+            del self._pending[uid]
+
+        self.active_batch = len(self._pending) > 0
+        return responses
+
+    def remove(self, uids: list[int]) -> None:
+        for uid in uids:
+            self._pending.pop(uid, None)
+        self.active_batch = len(self._pending) > 0
 
 
 INIT_TASK = ConnectToGroup(
@@ -113,11 +180,24 @@ def patch_out_mlx(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(mlx_runner, "load_mlx_items", make_nothin((1, 1, 1)))
     monkeypatch.setattr(mlx_runner, "warmup_inference", make_nothin(1))
     monkeypatch.setattr(mlx_runner, "_check_for_debug_prompts", nothin)
+    monkeypatch.setattr(mlx_runner, "apply_chat_template", make_nothin("fake prompt"))
+    monkeypatch.setattr(mlx_runner, "mx_barrier", nothin)
 
-    def fake_generate(*_1: object, **_2: object):
-        yield GenerationResponse(token=0, text="hi", finish_reason="stop")
+    # Mock BatchGenerator with our fake implementation
+    monkeypatch.setattr(mlx_runner, "BatchGenerator", FakeBatchGenerator)
 
-    monkeypatch.setattr(mlx_runner, "mlx_generate", fake_generate)
+    # Mock tokenizer.encode to return a list of tokens
+    class FakeTokenizer:
+        def encode(self, text: str) -> list[int]:
+            return [1, 2, 3]
+
+        def decode(self, tokens: list[int]) -> str:
+            return "hi"
+
+    # Update load_mlx_items to return our fake tokenizer
+    monkeypatch.setattr(
+        mlx_runner, "load_mlx_items", lambda *args, **kwargs: (1, FakeTokenizer(), 1)
+    )
 
 
 def _run(tasks: Iterable[Task]):

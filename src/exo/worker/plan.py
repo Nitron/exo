@@ -49,17 +49,22 @@ def plan(
     instances: Mapping[InstanceId, Instance],
     all_runners: Mapping[RunnerId, RunnerStatus],  # all global
     tasks: Mapping[TaskId, Task],
-) -> Task | None:
+) -> Task | list[Task] | None:
     # Python short circuiting OR logic should evaluate these sequentially.
-    return (
+    # Returns either a single setup Task, a list of ChatCompletion tasks, or None.
+    setup_task = (
         _kill_runner(runners, all_runners, instances)
         or _create_runner(node_id, runners, instances)
         or _model_needs_download(runners, download_status)
         or _init_distributed_backend(runners, all_runners)
         or _load_model(runners, all_runners, global_download_status)
         or _ready_to_warmup(runners, all_runners)
-        or _pending_tasks(runners, tasks, all_runners)
     )
+    if setup_task:
+        return setup_task
+
+    pending = _pending_tasks(runners, tasks, all_runners)
+    return pending if pending else None
 
 
 def _kill_runner(
@@ -262,7 +267,8 @@ def _pending_tasks(
     runners: Mapping[RunnerId, RunnerSupervisor],
     tasks: Mapping[TaskId, Task],
     all_runners: Mapping[RunnerId, RunnerStatus],
-) -> Task | None:
+) -> list[Task]:
+    pending_tasks: list[Task] = []
     for task in tasks.values():
         # for now, just forward chat completions
         if not isinstance(task, ChatCompletion):
@@ -280,4 +286,6 @@ def _pending_tasks(
                 isinstance(all_runners[global_runner_id], (RunnerReady, RunnerRunning))
                 for global_runner_id in runner.bound_instance.instance.shard_assignments.runner_to_shard
             ):
-                return task
+                pending_tasks.append(task)
+                break
+    return pending_tasks

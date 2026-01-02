@@ -72,7 +72,9 @@ def test_plan_forwards_pending_chat_completion_when_runner_ready():
         tasks={TASK_1_ID: task},
     )
 
-    assert result is task
+    assert isinstance(result, list)
+    assert len(result) == 1
+    assert result[0] is task
 
 
 def test_plan_does_not_forward_chat_completion_if_any_runner_not_ready():
@@ -229,6 +231,66 @@ def test_plan_ignores_non_pending_or_non_chat_tasks():
     )
 
     assert result is None
+
+
+def test_plan_forwards_multiple_pending_chat_completions():
+    """
+    When there are multiple pending ChatCompletion tasks for the local instance
+    and all runners are Ready/Running, plan() should return all pending tasks.
+    """
+    shard0 = get_pipeline_shard_metadata(MODEL_A_ID, device_rank=0, world_size=2)
+    shard1 = get_pipeline_shard_metadata(MODEL_A_ID, device_rank=1, world_size=2)
+    instance = get_mlx_ring_instance(
+        instance_id=INSTANCE_1_ID,
+        model_id=MODEL_A_ID,
+        node_to_runner={NODE_A: RUNNER_1_ID, NODE_B: RUNNER_2_ID},
+        runner_to_shard={RUNNER_1_ID: shard0, RUNNER_2_ID: shard1},
+    )
+    bound_instance = BoundInstance(
+        instance=instance, bound_runner_id=RUNNER_1_ID, bound_node_id=NODE_A
+    )
+    local_runner = FakeRunnerSupervisor(
+        bound_instance=bound_instance, status=RunnerReady()
+    )
+
+    runners = {RUNNER_1_ID: local_runner}
+    instances = {INSTANCE_1_ID: instance}
+    all_runners = {
+        RUNNER_1_ID: RunnerReady(),
+        RUNNER_2_ID: RunnerReady(),
+    }
+
+    task1 = ChatCompletion(
+        task_id=TASK_1_ID,
+        instance_id=INSTANCE_1_ID,
+        task_status=TaskStatus.Pending,
+        command_id=COMMAND_1_ID,
+        task_params=ChatCompletionTaskParams(model=MODEL_A_ID, messages=[]),
+    )
+
+    task2_id = TaskId("task-2")
+    task2 = ChatCompletion(
+        task_id=task2_id,
+        instance_id=INSTANCE_1_ID,
+        task_status=TaskStatus.Pending,
+        command_id=COMMAND_1_ID,
+        task_params=ChatCompletionTaskParams(model=MODEL_A_ID, messages=[]),
+    )
+
+    result = plan_mod.plan(
+        node_id=NODE_A,
+        runners=runners,  # type: ignore
+        download_status={},
+        global_download_status={NODE_A: []},
+        instances=instances,
+        all_runners=all_runners,
+        tasks={TASK_1_ID: task1, task2_id: task2},
+    )
+
+    assert isinstance(result, list)
+    assert len(result) == 2
+    assert task1 in result
+    assert task2 in result
 
 
 def test_plan_returns_none_when_nothing_to_do():

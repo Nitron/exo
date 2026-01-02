@@ -177,7 +177,7 @@ class Worker:
         while True:
             await anyio.sleep(0.1)
             # 3. based on the updated state, we plan & execute an operation.
-            task: Task | None = plan(
+            result = plan(
                 self.node_id,
                 self.runners,
                 self.download_status,
@@ -186,8 +186,21 @@ class Worker:
                 self.state.runners,
                 self.state.tasks,
             )
-            if task is None:
+            if result is None:
                 continue
+
+            # Handle list of ChatCompletion tasks (continuous batching)
+            if isinstance(result, list):
+                for task in result:
+                    logger.info(f"Worker plan: {task.__class__.__name__}")
+                    assert task.task_status
+                    await self.event_sender.send(TaskCreated(task_id=task.task_id, task=task))
+                    # Submit ChatCompletion tasks without blocking
+                    await self.runners[self._task_to_runner_id(task)].submit_task(task)
+                continue
+
+            # Handle single setup task
+            task = result
             logger.info(f"Worker plan: {task.__class__.__name__}")
             assert task.task_status
             await self.event_sender.send(TaskCreated(task_id=task.task_id, task=task))

@@ -117,6 +117,14 @@ class RunnerSupervisor:
         assert self._tg
         self._tg.cancel_scope.cancel()
 
+    async def submit_task(self, task: Task):
+        """Submit a task without waiting for completion. Used for batching."""
+        logger.info(f"Submitting task {task}")
+        try:
+            self._task_sender.send(task)
+        except ClosedResourceError:
+            logger.warning(f"Task {task} dropped, runner closed communication.")
+
     async def start_task(self, task: Task):
         logger.info(f"Starting task {task}")
         event = anyio.Event()
@@ -136,7 +144,9 @@ class RunnerSupervisor:
                     if isinstance(event, RunnerStatusUpdated):
                         self.status = event.runner_status
                     if isinstance(event, TaskAcknowledged):
-                        self.pending.pop(event.task_id).set()
+                        # Task may not be in pending if submitted via submit_task()
+                        if event.task_id in self.pending:
+                            self.pending.pop(event.task_id).set()
                         continue
                     await self._event_sender.send(event)
             except (ClosedResourceError, BrokenResourceError) as e:

@@ -60,6 +60,11 @@ class Shutdown(BaseTask):  # emitted by Worker
     runner_id: RunnerId
 
 
+class CancelTask(BaseTask):  # emitted by Master
+    """Cancel an in-flight ChatCompletion task."""
+    target_task_id: TaskId
+
+
 Task = (
     CreateRunner
     | DownloadModel
@@ -68,4 +73,5 @@ Task = (
     | StartWarmup
     | ChatCompletion
     | Shutdown
+    | CancelTask
 )
