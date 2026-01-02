@@ -106,13 +106,14 @@ def tool_calls_to_response(tool_calls: list[ToolCall]) -> list[ToolCallObject]:
     """Convert parsed ToolCalls to OpenAI response format."""
     return [
         ToolCallObject(
+            index=i,
             id=call.id,
             function=ToolCallFunction(
                 name=call.name,
                 arguments=call.arguments,
             ),
         )
-        for call in tool_calls
+        for i, call in enumerate(tool_calls)
     ]
 
 
@@ -453,10 +454,8 @@ class API:
             last_chunk = chunk
 
             if not buffering_tools and parser.detect_tool_start(buffer):
-                # Content before tool calls - emit it
-                content, _ = parser.split_content_and_tools(buffer)
-                if content:
-                    yield chunk.model_copy(update={"text": content})
+                # Tool call started - stop streaming content
+                # (previous chunks were already yielded in the elif branch)
                 buffering_tools = True
 
             elif not buffering_tools:

@@ -281,6 +281,39 @@ def get_tokenizer(model_path: Path, shard_metadata: ShardMetadata):
     return tokenizer
 
 
+def format_tools_for_deepseek(tools: list[dict[str, Any]]) -> str:
+    """Format tools into DeepSeek's expected system prompt format.
+
+    DeepSeek expects tools in the system message with explicit format instructions
+    telling the model to use special tokens for tool calls.
+    """
+    if not tools:
+        return ""
+
+    lines = ["\n\n## Tools\n\nYou have access to the following tools:\n"]
+
+    for tool in tools:
+        if tool.get("type") == "function":
+            func = tool.get("function", {})
+            name = func.get("name", "unknown")
+            func_json = json.dumps(func, indent=2)
+            lines.append(f"\n- `{name}`:\n```json\n{func_json}\n```\n")
+
+    # Add explicit format instructions (required for DeepSeek to use special tokens)
+    lines.append(
+        "\n\n## Tool Call Format\n\n"
+        "When you need to call a tool, you MUST use this exact format:\n"
+        "`<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function_name<｜tool▁sep｜>"
+        '{"arg": "value"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>`\n\n'
+        "Requirements:\n"
+        "- Tool call names must exactly match available tool names\n"
+        "- Arguments must be valid JSON matching the tool's parameter schema\n"
+        "- For multiple tool calls, chain them directly without separators\n"
+    )
+
+    return "".join(lines)
+
+
 def apply_chat_template(
     tokenizer: TokenizerWrapper,
     chat_task_data: ChatCompletionTaskParams,
@@ -306,15 +339,27 @@ def apply_chat_template(
             {k: v for k, v in message.model_dump().items() if v is not None}  # type: ignore
         )
 
+    # Inject tools into system message for DeepSeek (template doesn't handle tools param)
+    if chat_task_data.tools:
+        tools_text = format_tools_for_deepseek(chat_task_data.tools)
+        if tools_text:
+            # Find or create system message
+            if formatted_messages and formatted_messages[0].get("role") == "system":
+                # Append to existing system message
+                formatted_messages[0]["content"] = (
+                    formatted_messages[0].get("content", "") + tools_text
+                )
+            else:
+                # Create new system message with tools
+                formatted_messages.insert(
+                    0, {"role": "system", "content": f"You are a helpful assistant.{tools_text}"}
+                )
+
     # Build template kwargs
     template_kwargs: dict[str, Any] = {
         "tokenize": False,
         "add_generation_prompt": True,
     }
-
-    # Pass tools if provided
-    if chat_task_data.tools:
-        template_kwargs["tools"] = chat_task_data.tools
 
     prompt: str = tokenizer.apply_chat_template(  # type: ignore
         formatted_messages,

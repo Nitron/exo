@@ -24,6 +24,7 @@ class ToolCallFunction(BaseModel):
 class ToolCallObject(BaseModel):
     """A tool call object in the OpenAI format."""
 
+    index: int = 0
     id: str
     type: Literal["function"] = "function"
     function: ToolCallFunction
