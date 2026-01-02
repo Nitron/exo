@@ -73,6 +73,13 @@ encoding = load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
 def chunk_to_response(
     chunk: TokenChunk, command_id: CommandId
 ) -> ChatCompletionResponse:
+    # Build the delta message
+    delta = ChatCompletionMessage(role="assistant", content=chunk.text if chunk.text else None)
+
+    # Add tool calls if present
+    if chunk.tool_calls:
+        delta.tool_calls = tool_calls_to_response(chunk.tool_calls)
+
     return ChatCompletionResponse(
         id=command_id,
         created=int(time.time()),
@@ -80,7 +87,7 @@ def chunk_to_response(
         choices=[
             StreamingChoiceResponse(
                 index=0,
-                delta=ChatCompletionMessage(role="assistant", content=chunk.text),
+                delta=delta,
                 finish_reason=chunk.finish_reason,
             )
         ],
@@ -476,7 +483,7 @@ class API:
             yield last_chunk.model_copy(update={"text": buffer})
 
     async def _chat_chunk_stream(
-        self, command_id: CommandId, parse_gpt_oss: bool
+        self, command_id: CommandId, parse_gpt_oss: bool, model_meta: ModelMetadata | None = None
     ) -> AsyncGenerator[TokenChunk, None]:
         """Yield `TokenChunk`s for a given command until completion."""
 
@@ -484,16 +491,18 @@ class API:
             self._chat_completion_queues[command_id], recv = channel[TokenChunk]()
 
             with recv as token_chunks:
+                # Layer 1: GPT-OSS harmony parsing
                 if parse_gpt_oss:
-                    async for chunk in self._process_gpt_oss(token_chunks):
-                        yield chunk
-                        if chunk.finish_reason is not None:
-                            break
-                else:
-                    async for chunk in token_chunks:
-                        yield chunk
-                        if chunk.finish_reason is not None:
-                            break
+                    token_chunks = self._process_gpt_oss(token_chunks)
+
+                # Layer 2: Tool call parsing
+                if model_meta and model_meta.tool_format:
+                    token_chunks = self._process_tool_calls(token_chunks, model_meta.tool_format)
+
+                async for chunk in token_chunks:
+                    yield chunk
+                    if chunk.finish_reason is not None:
+                        break
 
         except anyio.get_cancelled_exc_class():
             # TODO: TaskCancelled
@@ -509,11 +518,11 @@ class API:
             del self._chat_completion_queues[command_id]
 
     async def _generate_chat_stream(
-        self, command_id: CommandId, parse_gpt_oss: bool
+        self, command_id: CommandId, parse_gpt_oss: bool, model_meta: ModelMetadata | None = None
     ) -> AsyncGenerator[str, None]:
         """Generate chat completion stream as JSON strings."""
 
-        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss):
+        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss, model_meta):
             chunk_response: ChatCompletionResponse = chunk_to_response(
                 chunk, command_id
             )
@@ -525,25 +534,38 @@ class API:
                 yield "data: [DONE]\n\n"
 
     async def _collect_chat_completion(
-        self, command_id: CommandId, parse_gpt_oss: bool
+        self, command_id: CommandId, parse_gpt_oss: bool, model_meta: ModelMetadata | None = None
     ) -> ChatCompletionResponse:
         """Collect all token chunks for a chat completion and return a single response."""
 
         text_parts: list[str] = []
         model: str | None = None
         finish_reason: FinishReason | None = None
+        collected_tool_calls: list[ToolCall] = []
 
-        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss):
+        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss, model_meta):
             if model is None:
                 model = chunk.model
 
             text_parts.append(chunk.text)
+
+            if chunk.tool_calls:
+                collected_tool_calls.extend(chunk.tool_calls)
 
             if chunk.finish_reason is not None:
                 finish_reason = chunk.finish_reason
 
         combined_text = "".join(text_parts)
         assert model is not None
+
+        # Build response
+        message = ChatCompletionMessage(
+            role="assistant",
+            content=combined_text if combined_text else None,
+        )
+
+        if collected_tool_calls:
+            message.tool_calls = tool_calls_to_response(collected_tool_calls)
 
         return ChatCompletionResponse(
             id=command_id,
@@ -552,10 +574,7 @@ class API:
             choices=[
                 ChatCompletionChoice(
                     index=0,
-                    message=ChatCompletionMessage(
-                        role="assistant",
-                        content=combined_text,
-                    ),
+                    message=message,
                     finish_reason=finish_reason,
                 )
             ],
@@ -590,11 +609,11 @@ class API:
         await self._send(command)
         if payload.stream:
             return StreamingResponse(
-                self._generate_chat_stream(command.command_id, parse_gpt_oss),
+                self._generate_chat_stream(command.command_id, parse_gpt_oss, model_meta),
                 media_type="text/event-stream",
             )
 
-        return await self._collect_chat_completion(command.command_id, parse_gpt_oss)
+        return await self._collect_chat_completion(command.command_id, parse_gpt_oss, model_meta)
 
     def _calculate_total_available_memory(self) -> Memory:
         """Calculate total available memory across all nodes in bytes."""
