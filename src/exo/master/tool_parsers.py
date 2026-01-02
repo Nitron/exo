@@ -98,3 +98,23 @@ class DeepSeekToolParser:
 
         start_idx = text.index(self.START)
         return text[:start_idx], text[start_idx:]
+
+
+# Parser registry - maps tool_format strings to parser instances
+TOOL_PARSERS: dict[str, ToolParser] = {
+    "deepseek": DeepSeekToolParser(),
+}
+
+
+def get_parser(tool_format: str | None) -> ToolParser | None:
+    """Get the appropriate parser for a tool format.
+
+    Args:
+        tool_format: The tool format string from model metadata, or None.
+
+    Returns:
+        A ToolParser instance if the format is supported, None otherwise.
+    """
+    if tool_format is None:
+        return None
+    return TOOL_PARSERS.get(tool_format)

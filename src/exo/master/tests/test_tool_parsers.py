@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from exo.master.tool_parsers import DeepSeekToolParser, ToolCall
+from exo.master.tool_parsers import DeepSeekToolParser, ToolCall, get_parser
 
 
 class TestDeepSeekToolParser:
@@ -101,3 +101,17 @@ class TestDeepSeekToolParser:
         parsed = json.loads(calls[0].arguments)
         assert parsed["query"] == "test"
         assert parsed["options"]["limit"] == 10
+
+
+class TestParserRegistry:
+    def test_get_parser_returns_deepseek_parser(self) -> None:
+        parser = get_parser("deepseek")
+        assert isinstance(parser, DeepSeekToolParser)
+
+    def test_get_parser_returns_none_for_unknown_format(self) -> None:
+        parser = get_parser("unknown_format")
+        assert parser is None
+
+    def test_get_parser_returns_none_for_none_input(self) -> None:
+        parser = get_parser(None)
+        assert parser is None
