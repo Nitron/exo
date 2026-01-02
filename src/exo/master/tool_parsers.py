@@ -38,3 +38,63 @@ class ToolParser(Protocol):
     def split_content_and_tools(self, text: str) -> tuple[str, str]:
         """Split text into content before tools and tool call section."""
         ...
+
+
+class DeepSeekToolParser:
+    """Parser for DeepSeek V3.x tool call format."""
+
+    START = "<｜tool▁calls▁begin｜>"
+    END = "<｜tool▁calls▁end｜>"
+    CALL_START = "<｜tool▁call▁begin｜>"
+    CALL_END = "<｜tool▁call▁end｜>"
+    SEP = "<｜tool▁sep｜>"
+
+    def detect_tool_start(self, text: str) -> bool:
+        """Check if text contains the start of a tool call block."""
+        return self.START in text
+
+    def detect_tool_end(self, text: str) -> bool:
+        """Check if text contains the end of a tool call block."""
+        return self.END in text
+
+    def extract_tool_calls(self, text: str) -> list[ToolCall]:
+        """Extract tool calls from text."""
+        if self.START not in text or self.END not in text:
+            return []
+
+        # Extract the tool calls block
+        start_idx = text.index(self.START) + len(self.START)
+        end_idx = text.index(self.END)
+        tools_block = text[start_idx:end_idx]
+
+        # Parse individual tool calls
+        calls: list[ToolCall] = []
+        pattern = re.compile(
+            re.escape(self.CALL_START)
+            + r"(.+?)"
+            + re.escape(self.SEP)
+            + r"(.+?)"
+            + re.escape(self.CALL_END),
+            re.DOTALL,
+        )
+
+        for match in pattern.finditer(tools_block):
+            name = match.group(1).strip()
+            arguments = match.group(2).strip()
+            calls.append(
+                ToolCall(
+                    id=generate_tool_call_id(),
+                    name=name,
+                    arguments=arguments,
+                )
+            )
+
+        return calls
+
+    def split_content_and_tools(self, text: str) -> tuple[str, str]:
+        """Split text into content before tools and tool call section."""
+        if self.START not in text:
+            return text, ""
+
+        start_idx = text.index(self.START)
+        return text[:start_idx], text[start_idx:]
