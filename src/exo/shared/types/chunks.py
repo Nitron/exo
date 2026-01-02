@@ -1,13 +1,10 @@
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from exo.utils.pydantic_ext import TaggedModel
 
 from .api import FinishReason
 from .models import ModelId
-
-if TYPE_CHECKING:
-    from exo.master.tool_parsers import ToolCall
 
 
 class ChunkType(str, Enum):
@@ -24,7 +21,7 @@ class TokenChunk(BaseChunk):
     text: str
     token_id: int
     finish_reason: FinishReason | None = None
-    tool_calls: list["ToolCall"] | None = None
+    tool_calls: list[Any] | None = None  # list[ToolCall] at runtime, Any to avoid circular import
 
 
 class ImageChunk(BaseChunk):
