@@ -1,10 +1,12 @@
-"""Tests for tool call parsers."""
+"""Tests for tool call parsers and tool use utilities."""
 
 import json
 
 import pytest
 
+from exo.master.api import tool_calls_to_response
 from exo.master.tool_parsers import DeepSeekToolParser, ToolCall, get_parser
+from exo.worker.engines.mlx.utils_mlx import format_tools_for_deepseek
 
 
 class TestDeepSeekToolParser:
@@ -115,3 +117,102 @@ class TestParserRegistry:
     def test_get_parser_returns_none_for_none_input(self) -> None:
         parser = get_parser(None)
         assert parser is None
+
+
+class TestFormatToolsForDeepseek:
+    def test_returns_empty_string_for_empty_list(self) -> None:
+        result = format_tools_for_deepseek([])
+        assert result == ""
+
+    def test_formats_single_function_tool(self) -> None:
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the weather for a location",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"location": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        result = format_tools_for_deepseek(tools)
+
+        assert "## Tools" in result
+        assert "`get_weather`" in result
+        assert "Get the weather for a location" in result
+        assert "## Tool Call Format" in result
+        assert "<｜tool▁calls▁begin｜>" in result
+
+    def test_formats_multiple_tools(self) -> None:
+        tools = [
+            {"type": "function", "function": {"name": "tool_a", "description": "A"}},
+            {"type": "function", "function": {"name": "tool_b", "description": "B"}},
+        ]
+        result = format_tools_for_deepseek(tools)
+
+        assert "`tool_a`" in result
+        assert "`tool_b`" in result
+
+    def test_skips_non_function_tools(self) -> None:
+        tools = [
+            {"type": "other", "something": "else"},
+            {"type": "function", "function": {"name": "valid_tool"}},
+        ]
+        result = format_tools_for_deepseek(tools)
+
+        assert "`valid_tool`" in result
+        assert "other" not in result
+
+    def test_includes_format_instructions(self) -> None:
+        tools = [{"type": "function", "function": {"name": "test"}}]
+        result = format_tools_for_deepseek(tools)
+
+        assert "you MUST use this exact format" in result
+        assert "<｜tool▁call▁begin｜>" in result
+        assert "<｜tool▁sep｜>" in result
+        assert "<｜tool▁call▁end｜>" in result
+
+
+class TestToolCallsToResponse:
+    def test_converts_single_tool_call(self) -> None:
+        calls = [ToolCall(id="call_abc123", name="get_weather", arguments='{"loc": "NYC"}')]
+        result = tool_calls_to_response(calls)
+
+        assert len(result) == 1
+        assert result[0].index == 0
+        assert result[0].id == "call_abc123"
+        assert result[0].type == "function"
+        assert result[0].function.name == "get_weather"
+        assert result[0].function.arguments == '{"loc": "NYC"}'
+
+    def test_converts_multiple_tool_calls_with_indices(self) -> None:
+        calls = [
+            ToolCall(id="call_1", name="first", arguments="{}"),
+            ToolCall(id="call_2", name="second", arguments="{}"),
+            ToolCall(id="call_3", name="third", arguments="{}"),
+        ]
+        result = tool_calls_to_response(calls)
+
+        assert len(result) == 3
+        assert result[0].index == 0
+        assert result[1].index == 1
+        assert result[2].index == 2
+        assert result[0].function.name == "first"
+        assert result[1].function.name == "second"
+        assert result[2].function.name == "third"
+
+    def test_returns_empty_list_for_empty_input(self) -> None:
+        result = tool_calls_to_response([])
+        assert result == []
+
+    def test_preserves_complex_json_arguments(self) -> None:
+        args = json.dumps({"nested": {"key": "value"}, "array": [1, 2, 3]})
+        calls = [ToolCall(id="call_x", name="complex", arguments=args)]
+        result = tool_calls_to_response(calls)
+
+        assert result[0].function.arguments == args
+        parsed = json.loads(result[0].function.arguments)
+        assert parsed["nested"]["key"] == "value"
