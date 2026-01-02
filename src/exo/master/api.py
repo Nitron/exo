@@ -21,6 +21,7 @@ from openai_harmony import (  # pyright: ignore[reportMissingTypeStubs]
 )
 
 from exo.master.placement import place_instance as get_instance_placements
+from exo.master.tool_parsers import ToolCall, get_parser
 from exo.shared.apply import apply
 from exo.shared.election import ElectionMessage
 from exo.shared.logging import InterceptLogger
@@ -40,6 +41,8 @@ from exo.shared.types.api import (
     PlacementPreview,
     PlacementPreviewResponse,
     StreamingChoiceResponse,
+    ToolCallFunction,
+    ToolCallObject,
 )
 from exo.shared.types.chunks import TokenChunk
 from exo.shared.types.commands import (
@@ -70,6 +73,13 @@ encoding = load_harmony_encoding(HarmonyEncodingName.HARMONY_GPT_OSS)
 def chunk_to_response(
     chunk: TokenChunk, command_id: CommandId
 ) -> ChatCompletionResponse:
+    # Build the delta message
+    delta = ChatCompletionMessage(role="assistant", content=chunk.text if chunk.text else None)
+
+    # Add tool calls if present
+    if chunk.tool_calls:
+        delta.tool_calls = tool_calls_to_response(chunk.tool_calls)
+
     return ChatCompletionResponse(
         id=command_id,
         created=int(time.time()),
@@ -77,7 +87,7 @@ def chunk_to_response(
         choices=[
             StreamingChoiceResponse(
                 index=0,
-                delta=ChatCompletionMessage(role="assistant", content=chunk.text),
+                delta=delta,
                 finish_reason=chunk.finish_reason,
             )
         ],
@@ -90,6 +100,21 @@ async def resolve_model_meta(model_id: str) -> ModelMetadata:
         return model_card.metadata
     else:
         return await get_model_meta(model_id)
+
+
+def tool_calls_to_response(tool_calls: list[ToolCall]) -> list[ToolCallObject]:
+    """Convert parsed ToolCalls to OpenAI response format."""
+    return [
+        ToolCallObject(
+            index=i,
+            id=call.id,
+            function=ToolCallFunction(
+                name=call.name,
+                arguments=call.arguments,
+            ),
+        )
+        for i, call in enumerate(tool_calls)
+    ]
 
 
 class API:
@@ -404,8 +429,60 @@ class API:
                 yield chunk
                 break
 
+    async def _process_tool_calls(
+        self,
+        token_chunks: Receiver[TokenChunk],
+        tool_format: str,
+    ) -> AsyncGenerator[TokenChunk, None]:
+        """Process token stream for tool calls.
+
+        Buffers tokens when tool call markers are detected, parses complete
+        tool calls, and yields modified chunks with tool_calls data.
+        """
+        parser = get_parser(tool_format)
+        if parser is None:
+            async for chunk in token_chunks:
+                yield chunk
+            return
+
+        buffer = ""
+        buffering_tools = False
+        last_chunk: TokenChunk | None = None
+
+        async for chunk in token_chunks:
+            buffer += chunk.text
+            last_chunk = chunk
+
+            if not buffering_tools and parser.detect_tool_start(buffer):
+                # Tool call started - stop streaming content
+                # (previous chunks were already yielded in the elif branch)
+                buffering_tools = True
+
+            elif not buffering_tools:
+                # Normal content, pass through
+                yield chunk
+
+            # When buffering, check if we have complete tool calls
+            if buffering_tools and parser.detect_tool_end(buffer):
+                tool_calls = parser.extract_tool_calls(buffer)
+                if tool_calls and last_chunk:
+                    # Yield a final chunk with tool_calls info
+                    # The actual tool_calls will be added in the response formatting
+                    yield last_chunk.model_copy(
+                        update={
+                            "text": "",
+                            "finish_reason": "tool_calls",
+                            "tool_calls": tool_calls,
+                        }
+                    )
+                return
+
+        # If we reach here while buffering, yield what we have
+        if buffering_tools and last_chunk:
+            yield last_chunk.model_copy(update={"text": buffer})
+
     async def _chat_chunk_stream(
-        self, command_id: CommandId, parse_gpt_oss: bool
+        self, command_id: CommandId, parse_gpt_oss: bool, model_meta: ModelMetadata | None = None
     ) -> AsyncGenerator[TokenChunk, None]:
         """Yield `TokenChunk`s for a given command until completion."""
 
@@ -413,16 +490,18 @@ class API:
             self._chat_completion_queues[command_id], recv = channel[TokenChunk]()
 
             with recv as token_chunks:
+                # Layer 1: GPT-OSS harmony parsing
                 if parse_gpt_oss:
-                    async for chunk in self._process_gpt_oss(token_chunks):
-                        yield chunk
-                        if chunk.finish_reason is not None:
-                            break
-                else:
-                    async for chunk in token_chunks:
-                        yield chunk
-                        if chunk.finish_reason is not None:
-                            break
+                    token_chunks = self._process_gpt_oss(token_chunks)
+
+                # Layer 2: Tool call parsing
+                if model_meta and model_meta.tool_format:
+                    token_chunks = self._process_tool_calls(token_chunks, model_meta.tool_format)
+
+                async for chunk in token_chunks:
+                    yield chunk
+                    if chunk.finish_reason is not None:
+                        break
 
         except anyio.get_cancelled_exc_class():
             # TODO: TaskCancelled
@@ -438,11 +517,11 @@ class API:
             del self._chat_completion_queues[command_id]
 
     async def _generate_chat_stream(
-        self, command_id: CommandId, parse_gpt_oss: bool
+        self, command_id: CommandId, parse_gpt_oss: bool, model_meta: ModelMetadata | None = None
     ) -> AsyncGenerator[str, None]:
         """Generate chat completion stream as JSON strings."""
 
-        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss):
+        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss, model_meta):
             chunk_response: ChatCompletionResponse = chunk_to_response(
                 chunk, command_id
             )
@@ -454,25 +533,38 @@ class API:
                 yield "data: [DONE]\n\n"
 
     async def _collect_chat_completion(
-        self, command_id: CommandId, parse_gpt_oss: bool
+        self, command_id: CommandId, parse_gpt_oss: bool, model_meta: ModelMetadata | None = None
     ) -> ChatCompletionResponse:
         """Collect all token chunks for a chat completion and return a single response."""
 
         text_parts: list[str] = []
         model: str | None = None
         finish_reason: FinishReason | None = None
+        collected_tool_calls: list[ToolCall] = []
 
-        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss):
+        async for chunk in self._chat_chunk_stream(command_id, parse_gpt_oss, model_meta):
             if model is None:
                 model = chunk.model
 
             text_parts.append(chunk.text)
+
+            if chunk.tool_calls:
+                collected_tool_calls.extend(chunk.tool_calls)
 
             if chunk.finish_reason is not None:
                 finish_reason = chunk.finish_reason
 
         combined_text = "".join(text_parts)
         assert model is not None
+
+        # Build response
+        message = ChatCompletionMessage(
+            role="assistant",
+            content=combined_text if combined_text else None,
+        )
+
+        if collected_tool_calls:
+            message.tool_calls = tool_calls_to_response(collected_tool_calls)
 
         return ChatCompletionResponse(
             id=command_id,
@@ -481,10 +573,7 @@ class API:
             choices=[
                 ChatCompletionChoice(
                     index=0,
-                    message=ChatCompletionMessage(
-                        role="assistant",
-                        content=combined_text,
-                    ),
+                    message=message,
                     finish_reason=finish_reason,
                 )
             ],
@@ -519,11 +608,11 @@ class API:
         await self._send(command)
         if payload.stream:
             return StreamingResponse(
-                self._generate_chat_stream(command.command_id, parse_gpt_oss),
+                self._generate_chat_stream(command.command_id, parse_gpt_oss, model_meta),
                 media_type="text/event-stream",
             )
 
-        return await self._collect_chat_completion(command.command_id, parse_gpt_oss)
+        return await self._collect_chat_completion(command.command_id, parse_gpt_oss, model_meta)
 
     def _calculate_total_available_memory(self) -> Memory:
         """Calculate total available memory across all nodes in bytes."""

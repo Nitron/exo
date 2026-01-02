@@ -53,6 +53,7 @@ MODEL_CARDS: dict[str, ModelCard] = {
             n_layers=61,
             hidden_size=7168,
             supports_tensor=True,
+            tool_format="deepseek",
         ),
     ),
     "deepseek-v3.1-8bit": ModelCard(
@@ -68,6 +69,7 @@ MODEL_CARDS: dict[str, ModelCard] = {
             n_layers=61,
             hidden_size=7168,
             supports_tensor=True,
+            tool_format="deepseek",
         ),
     ),
     # "deepseek-v3.2": ModelCard(

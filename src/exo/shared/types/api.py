@@ -14,6 +14,22 @@ FinishReason = Literal[
 ]
 
 
+class ToolCallFunction(BaseModel):
+    """Function details within a tool call."""
+
+    name: str
+    arguments: str
+
+
+class ToolCallObject(BaseModel):
+    """A tool call object in the OpenAI format."""
+
+    index: int = 0
+    id: str
+    type: Literal["function"] = "function"
+    function: ToolCallFunction
+
+
 class ModelListModel(BaseModel):
     id: str
     object: str = "model"
@@ -46,7 +62,7 @@ class ChatCompletionMessage(BaseModel):
     ) = None
     thinking: str | None = None  # Added for GPT-OSS harmony format support
     name: str | None = None
-    tool_calls: list[dict[str, Any]] | None = None
+    tool_calls: list[ToolCallObject] | None = None
     tool_call_id: str | None = None
     function_call: dict[str, Any] | None = None
 
