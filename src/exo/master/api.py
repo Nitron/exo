@@ -21,6 +21,7 @@ from openai_harmony import (  # pyright: ignore[reportMissingTypeStubs]
 )
 
 from exo.master.placement import place_instance as get_instance_placements
+from exo.master.tool_parsers import ToolCall, get_parser
 from exo.shared.apply import apply
 from exo.shared.election import ElectionMessage
 from exo.shared.logging import InterceptLogger
@@ -40,6 +41,8 @@ from exo.shared.types.api import (
     PlacementPreview,
     PlacementPreviewResponse,
     StreamingChoiceResponse,
+    ToolCallFunction,
+    ToolCallObject,
 )
 from exo.shared.types.chunks import TokenChunk
 from exo.shared.types.commands import (
@@ -90,6 +93,20 @@ async def resolve_model_meta(model_id: str) -> ModelMetadata:
         return model_card.metadata
     else:
         return await get_model_meta(model_id)
+
+
+def tool_calls_to_response(tool_calls: list[ToolCall]) -> list[ToolCallObject]:
+    """Convert parsed ToolCalls to OpenAI response format."""
+    return [
+        ToolCallObject(
+            id=call.id,
+            function=ToolCallFunction(
+                name=call.name,
+                arguments=call.arguments,
+            ),
+        )
+        for call in tool_calls
+    ]
 
 
 class API:
