@@ -30,7 +30,7 @@ async def check_reachability(
                 body = body[1:-1]
 
             return NodeId(body) or None
-        except OSError:
+        except (OSError, http.client.HTTPException):
             return None
         finally:
             connection.close()
