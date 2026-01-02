@@ -421,6 +421,60 @@ class API:
                 yield chunk
                 break
 
+    async def _process_tool_calls(
+        self,
+        token_chunks: Receiver[TokenChunk],
+        tool_format: str,
+    ) -> AsyncGenerator[TokenChunk, None]:
+        """Process token stream for tool calls.
+
+        Buffers tokens when tool call markers are detected, parses complete
+        tool calls, and yields modified chunks with tool_calls data.
+        """
+        parser = get_parser(tool_format)
+        if parser is None:
+            async for chunk in token_chunks:
+                yield chunk
+            return
+
+        buffer = ""
+        buffering_tools = False
+        last_chunk: TokenChunk | None = None
+
+        async for chunk in token_chunks:
+            buffer += chunk.text
+            last_chunk = chunk
+
+            if not buffering_tools and parser.detect_tool_start(buffer):
+                # Content before tool calls - emit it
+                content, _ = parser.split_content_and_tools(buffer)
+                if content:
+                    yield chunk.model_copy(update={"text": content})
+                buffering_tools = True
+
+            elif not buffering_tools:
+                # Normal content, pass through
+                yield chunk
+
+            # When buffering, check if we have complete tool calls
+            if buffering_tools and parser.detect_tool_end(buffer):
+                tool_calls = parser.extract_tool_calls(buffer)
+                if tool_calls and last_chunk:
+                    # Yield a final chunk with tool_calls info
+                    # The actual tool_calls will be added in the response formatting
+                    yield last_chunk.model_copy(
+                        update={
+                            "text": "",
+                            "finish_reason": "tool_calls",
+                            "tool_calls": tool_calls,
+                        }
+                    )
+                return
+
+        # If we reach here while buffering, yield what we have
+        if buffering_tools and last_chunk:
+            yield last_chunk.model_copy(update={"text": buffer})
+
     async def _chat_chunk_stream(
         self, command_id: CommandId, parse_gpt_oss: bool
     ) -> AsyncGenerator[TokenChunk, None]:
