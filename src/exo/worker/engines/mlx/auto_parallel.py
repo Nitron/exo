@@ -16,6 +16,7 @@ from mlx_lm.models.cache import (
 from mlx_lm.models.deepseek_v3 import DeepseekV3MLP
 from mlx_lm.models.deepseek_v3 import Model as DeepseekV3Model
 from mlx_lm.models.llama import Model as LlamaModel
+from mlx_lm.models.minimax import Model as MiniMaxModel
 from mlx_lm.models.qwen3_moe import Model as Qwen3MoeModel
 from mlx_lm.models.qwen3_moe import Qwen3MoeSparseMoeBlock
 
@@ -239,6 +240,14 @@ def tensor_auto_parallel(
             all_to_sharded_linear_in_place,
             sharded_to_all_linear_in_place,
         )
+    elif isinstance(model, MiniMaxModel):
+        tensor_parallel_sharding_strategy = MiniMaxShardingStrategy(
+            group,
+            all_to_sharded_linear,
+            sharded_to_all_linear,
+            all_to_sharded_linear_in_place,
+            sharded_to_all_linear_in_place,
+        )
     else:
         raise ValueError(f"Unsupported model type: {type(model)}")
 
@@ -370,6 +379,65 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
 
 
 class ShardedQwenMoE(CustomMlxLayer):
+    def __init__(self, layer: _LayerCallable):
+        super().__init__(layer)
+        self.sharding_group: mx.distributed.Group | None = None
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if self.sharding_group is not None:
+            x = sum_gradients(self.sharding_group)(x)
+        y = self.original_layer.__call__(x)
+        if self.sharding_group is not None:
+            y = mx.distributed.all_sum(y, group=self.sharding_group)
+        return y
+
+
+class MiniMaxShardingStrategy(TensorParallelShardingStrategy):
+    def shard_model(self, model: nn.Module) -> nn.Module:
+        from exo.worker.runner.bootstrap import logger
+
+        model = cast(MiniMaxModel, model)
+        num_layers = len(model.layers)
+        logger.info(f"Sharding MiniMax model with {num_layers} layers...")
+        for i, layer in enumerate(model.layers):
+            # Shard the self attention
+            layer.self_attn.q_proj = self.all_to_sharded_linear(layer.self_attn.q_proj)
+            layer.self_attn.k_proj = self.all_to_sharded_linear(layer.self_attn.k_proj)
+            layer.self_attn.v_proj = self.all_to_sharded_linear(layer.self_attn.v_proj)
+            layer.self_attn.o_proj = self.sharded_to_all_linear(layer.self_attn.o_proj)
+            layer.self_attn.num_attention_heads //= self.N
+            layer.self_attn.num_key_value_heads //= self.N
+
+            # MiniMax uses QK normalization - need to shard the norm weights too
+            # since they're applied before reshaping to heads
+            if hasattr(layer.self_attn, "use_qk_norm") and layer.self_attn.use_qk_norm:
+                # q_norm weight has shape [num_heads * head_dim]
+                # After sharding q_proj, output is halved, so shard the norm weight
+                q_norm_weight = layer.self_attn.q_norm.weight
+                k_norm_weight = layer.self_attn.k_norm.weight
+                shard_size = q_norm_weight.shape[0] // self.N
+                start = self.group.rank() * shard_size
+                end = start + shard_size
+                layer.self_attn.q_norm.weight = q_norm_weight[start:end]
+                # k_norm matches k_proj output which is also sharded
+                k_shard_size = k_norm_weight.shape[0] // self.N
+                k_start = self.group.rank() * k_shard_size
+                k_end = k_start + k_shard_size
+                layer.self_attn.k_norm.weight = k_norm_weight[k_start:k_end]
+
+            # NOTE: MiniMax MoE uses SwitchGLU which has 3D weight tensors
+            # (stacked expert weights). The standard shard_inplace doesn't
+            # support this, so we leave the MoE unsharded for now.
+            # TODO: Implement proper SwitchGLU sharding.
+
+            if (i + 1) % 10 == 0 or i == num_layers - 1:
+                logger.info(f"Sharded layer {i + 1}/{num_layers}")
+
+        logger.info("MiniMax sharding complete")
+        return model
+
+
+class ShardedMiniMaxMoE(CustomMlxLayer):
     def __init__(self, layer: _LayerCallable):
         super().__init__(layer)
         self.sharding_group: mx.distributed.Group | None = None

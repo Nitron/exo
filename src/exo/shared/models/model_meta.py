@@ -123,4 +123,5 @@ async def _get_model_meta(model_id: str) -> ModelMetadata:
         supports_tensor=model_card.metadata.supports_tensor
         if model_card is not None
         else False,
+        tool_format=model_card.metadata.tool_format if model_card is not None else None,
     )

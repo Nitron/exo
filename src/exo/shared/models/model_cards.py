@@ -525,6 +525,23 @@ MODEL_CARDS: dict[str, ModelCard] = {
             supports_tensor=True,
         ),
     ),
+    # minimax
+    "minimax-m2.1-4bit": ModelCard(
+        short_id="minimax-m2.1-4bit",
+        model_id=ModelId("mlx-community/MiniMax-M2.1-4bit"),
+        name="MiniMax M2.1 (4-bit)",
+        description="""MiniMax M2.1 is a 456B MoE model with 45.9B active parameters.""",
+        tags=[],
+        metadata=ModelMetadata(
+            model_id=ModelId("mlx-community/MiniMax-M2.1-4bit"),
+            pretty_name="MiniMax M2.1 (4-bit)",
+            storage_size=Memory.from_gb(120),
+            n_layers=62,
+            hidden_size=3072,
+            supports_tensor=True,
+            tool_format="minimax",
+        ),
+    ),
     # Needs to be quantized g32 or g16.
     "glm-4.5-air-8bit": ModelCard(
         short_id="glm-4.5-air-8bit",

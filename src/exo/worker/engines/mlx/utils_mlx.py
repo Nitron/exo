@@ -243,16 +243,21 @@ def shard_and_load(
             logger.info(f"loading model from {model_path} with pipeline parallelism")
             model = pipeline_auto_parallel(model, group, shard_metadata)
 
+    logger.info("Sharding complete, evaluating model parameters...")
     mx.eval(model.parameters())
+    logger.info("Model parameters evaluated")
 
     # TODO: Do we need this?
     mx.eval(model)
+    logger.info("Model evaluated")
 
     logger.debug("SHARDED")
     logger.debug(model)
 
     # Synchronize processes before generation to avoid timeout
+    logger.info("Waiting at barrier for other nodes...")
     mx_barrier(group)
+    logger.info("Barrier complete, model ready")
 
     return model, tokenizer
 
@@ -335,9 +340,21 @@ def apply_chat_template(
             continue
 
         # Null values are not valid when applying templates in tokenizer
-        formatted_messages.append(
-            {k: v for k, v in message.model_dump().items() if v is not None}  # type: ignore
-        )
+        msg_dict = {k: v for k, v in message.model_dump().items() if v is not None}
+
+        # Some chat templates (e.g., MiniMax) expect tool_calls.function.arguments
+        # to be a dict, not a JSON string. Parse it if present.
+        if "tool_calls" in msg_dict and msg_dict["tool_calls"]:
+            for tool_call in msg_dict["tool_calls"]:
+                if "function" in tool_call and "arguments" in tool_call["function"]:
+                    args = tool_call["function"]["arguments"]
+                    if isinstance(args, str):
+                        try:
+                            tool_call["function"]["arguments"] = json.loads(args)
+                        except json.JSONDecodeError:
+                            pass  # Keep as string if not valid JSON
+
+        formatted_messages.append(msg_dict)
 
     # Build template kwargs
     template_kwargs: dict[str, Any] = {
