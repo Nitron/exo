@@ -5,7 +5,7 @@ import json
 import pytest
 
 from exo.master.api import tool_calls_to_response
-from exo.master.tool_parsers import DeepSeekToolParser, ToolCall, get_parser
+from exo.master.tool_parsers import DeepSeekToolParser, MiniMaxToolParser, ToolCall, get_parser
 from exo.worker.engines.mlx.utils_mlx import format_tools_for_deepseek
 
 
@@ -105,10 +105,126 @@ class TestDeepSeekToolParser:
         assert parsed["options"]["limit"] == 10
 
 
+class TestMiniMaxToolParser:
+    @pytest.fixture
+    def parser(self) -> MiniMaxToolParser:
+        return MiniMaxToolParser()
+
+    def test_detect_tool_start_returns_true_when_start_token_present(
+        self, parser: MiniMaxToolParser
+    ) -> None:
+        text = "Let me check that for you.<minimax:tool_call>"
+        assert parser.detect_tool_start(text) is True
+
+    def test_detect_tool_start_returns_false_when_no_start_token(
+        self, parser: MiniMaxToolParser
+    ) -> None:
+        text = "Just a normal response without tools."
+        assert parser.detect_tool_start(text) is False
+
+    def test_detect_tool_end_returns_true_when_end_token_present(
+        self, parser: MiniMaxToolParser
+    ) -> None:
+        text = '<minimax:tool_call><invoke name="test"></invoke></minimax:tool_call>'
+        assert parser.detect_tool_end(text) is True
+
+    def test_detect_tool_end_returns_false_when_no_end_token(
+        self, parser: MiniMaxToolParser
+    ) -> None:
+        text = '<minimax:tool_call><invoke name="test">'
+        assert parser.detect_tool_end(text) is False
+
+    def test_extract_single_tool_call(self, parser: MiniMaxToolParser) -> None:
+        text = """<minimax:tool_call>
+<invoke name="get_weather">
+<parameter name="location">Paris</parameter>
+</invoke>
+</minimax:tool_call>"""
+        calls = parser.extract_tool_calls(text)
+
+        assert len(calls) == 1
+        assert calls[0].name == "get_weather"
+        parsed = json.loads(calls[0].arguments)
+        assert parsed["location"] == "Paris"
+        assert calls[0].id.startswith("call_")
+
+    def test_extract_multiple_tool_calls(self, parser: MiniMaxToolParser) -> None:
+        text = """<minimax:tool_call>
+<invoke name="get_weather">
+<parameter name="location">Paris</parameter>
+</invoke>
+<invoke name="get_time">
+<parameter name="timezone">UTC</parameter>
+</invoke>
+</minimax:tool_call>"""
+        calls = parser.extract_tool_calls(text)
+
+        assert len(calls) == 2
+        assert calls[0].name == "get_weather"
+        assert calls[1].name == "get_time"
+        assert json.loads(calls[0].arguments)["location"] == "Paris"
+        assert json.loads(calls[1].arguments)["timezone"] == "UTC"
+        assert calls[0].id != calls[1].id
+
+    def test_extract_with_multiple_parameters(self, parser: MiniMaxToolParser) -> None:
+        text = """<minimax:tool_call>
+<invoke name="search">
+<parameter name="query">test query</parameter>
+<parameter name="limit">10</parameter>
+<parameter name="include_deleted">false</parameter>
+</invoke>
+</minimax:tool_call>"""
+        calls = parser.extract_tool_calls(text)
+
+        assert len(calls) == 1
+        assert calls[0].name == "search"
+        parsed = json.loads(calls[0].arguments)
+        assert parsed["query"] == "test query"
+        assert parsed["limit"] == 10  # Should be parsed as int
+        assert parsed["include_deleted"] is False  # Should be parsed as bool
+
+    def test_extract_returns_empty_list_when_no_tool_calls(
+        self, parser: MiniMaxToolParser
+    ) -> None:
+        text = "Just a normal response."
+        calls = parser.extract_tool_calls(text)
+        assert calls == []
+
+    def test_split_content_and_tools_with_content_before(
+        self, parser: MiniMaxToolParser
+    ) -> None:
+        text = """Let me check the weather.<minimax:tool_call>
+<invoke name="get_weather">
+<parameter name="location">Paris</parameter>
+</invoke>
+</minimax:tool_call>"""
+        content, tools = parser.split_content_and_tools(text)
+
+        assert content == "Let me check the weather."
+        assert "<minimax:tool_call>" in tools
+
+    def test_split_content_and_tools_no_content_before(
+        self, parser: MiniMaxToolParser
+    ) -> None:
+        text = """<minimax:tool_call>
+<invoke name="get_weather">
+<parameter name="location">Paris</parameter>
+</invoke>
+</minimax:tool_call>"""
+        content, tools = parser.split_content_and_tools(text)
+
+        assert content == ""
+        assert "<minimax:tool_call>" in tools
+
+
 class TestParserRegistry:
     def test_get_parser_returns_deepseek_parser(self) -> None:
         parser = get_parser("deepseek")
         assert isinstance(parser, DeepSeekToolParser)
+
+    def test_get_parser_returns_minimax_parser(self) -> None:
+        parser = get_parser("minimax")
+        assert isinstance(parser, MiniMaxToolParser)
 
     def test_get_parser_returns_none_for_unknown_format(self) -> None:
         parser = get_parser("unknown_format")

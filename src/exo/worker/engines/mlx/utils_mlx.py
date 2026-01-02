@@ -339,27 +339,30 @@ def apply_chat_template(
             {k: v for k, v in message.model_dump().items() if v is not None}  # type: ignore
         )
 
-    # Inject tools into system message for DeepSeek (template doesn't handle tools param)
-    if chat_task_data.tools:
-        tools_text = format_tools_for_deepseek(chat_task_data.tools)
-        if tools_text:
-            # Find or create system message
-            if formatted_messages and formatted_messages[0].get("role") == "system":
-                # Append to existing system message
-                formatted_messages[0]["content"] = (
-                    formatted_messages[0].get("content", "") + tools_text
-                )
-            else:
-                # Create new system message with tools
-                formatted_messages.insert(
-                    0, {"role": "system", "content": f"You are a helpful assistant.{tools_text}"}
-                )
-
     # Build template kwargs
     template_kwargs: dict[str, Any] = {
         "tokenize": False,
         "add_generation_prompt": True,
     }
+
+    # Handle tools based on model type
+    model_name = chat_task_data.model.lower()
+    if chat_task_data.tools:
+        if "deepseek" in model_name:
+            # DeepSeek: inject tools into system message (template doesn't handle tools param)
+            tools_text = format_tools_for_deepseek(chat_task_data.tools)
+            if tools_text:
+                if formatted_messages and formatted_messages[0].get("role") == "system":
+                    formatted_messages[0]["content"] = (
+                        formatted_messages[0].get("content", "") + tools_text
+                    )
+                else:
+                    formatted_messages.insert(
+                        0, {"role": "system", "content": f"You are a helpful assistant.{tools_text}"}
+                    )
+        else:
+            # Other models (MiniMax, etc.): pass tools to template
+            template_kwargs["tools"] = chat_task_data.tools
 
     prompt: str = tokenizer.apply_chat_template(  # type: ignore
         formatted_messages,
