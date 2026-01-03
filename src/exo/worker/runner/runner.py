@@ -40,6 +40,7 @@ from exo.shared.types.worker.runners import (
     RunnerWarmingUp,
 )
 from exo.utils.channels import ClosedResourceError, MpReceiver, MpSender
+from exo.worker.engines.mlx import TokenizerWrapper
 from exo.worker.engines.mlx.generator.generate import warmup_inference
 from exo.worker.engines.mlx.utils_mlx import (
     apply_chat_template,
@@ -184,14 +185,22 @@ def main(
 
                             prefill_batch_size = int(os.environ.get("EXO_PREFILL_BATCH_SIZE", "4"))
                             completion_batch_size = int(os.environ.get("EXO_COMPLETION_BATCH_SIZE", "8"))
+
+                            # Get stop tokens from tokenizer for proper generation termination
+                            stop_tokens: set[int] | None = None
+                            assert isinstance(tokenizer, TokenizerWrapper)
+                            if tokenizer.eos_token_ids:
+                                stop_tokens = set(tokenizer.eos_token_ids)
+
                             batch_gen = BatchGenerator(
                                 model=model,
                                 max_tokens=4096,
                                 sampler=sampler,
+                                stop_tokens=stop_tokens,
                                 prefill_batch_size=prefill_batch_size,
                                 completion_batch_size=completion_batch_size,
                             )
-                            logger.info(f"BatchGenerator initialized with prefill_batch_size={prefill_batch_size}, completion_batch_size={completion_batch_size}")
+                            logger.info(f"BatchGenerator initialized with prefill_batch_size={prefill_batch_size}, completion_batch_size={completion_batch_size}, stop_tokens={stop_tokens}")
                             logger.info("batch generator initialized")
 
                             current_status = RunnerReady()
@@ -272,8 +281,9 @@ def main(
                             )
                         )
 
-                # Log batch size for debugging
-                if pending_tasks:
+                # Log batch size only when it changes
+                if pending_tasks and len(pending_tasks) != getattr(main, '_last_batch_size', 0):
+                    main._last_batch_size = len(pending_tasks)  # type: ignore[attr-defined]
                     logger.info(f"Batch size: {len(pending_tasks)} pending tasks")
 
                 if batch_gen is not None and pending_tasks:

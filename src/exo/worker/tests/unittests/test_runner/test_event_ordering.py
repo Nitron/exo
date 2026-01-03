@@ -188,11 +188,16 @@ def patch_out_mlx(monkeypatch: pytest.MonkeyPatch):
 
     # Mock tokenizer.encode to return a list of tokens
     class FakeTokenizer:
+        eos_token_ids: list[int] = [2]  # Fake EOS token
+
         def encode(self, text: str) -> list[int]:
             return [1, 2, 3]
 
         def decode(self, tokens: list[int]) -> str:
             return "hi"
+
+    # Mock TokenizerWrapper isinstance check to accept FakeTokenizer
+    monkeypatch.setattr(mlx_runner, "TokenizerWrapper", FakeTokenizer)
 
     # Update load_mlx_items to return our fake tokenizer
     monkeypatch.setattr(

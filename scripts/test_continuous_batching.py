@@ -26,6 +26,7 @@ class RequestResult:
     total_time_ms: float
     token_count: int
     prompt_tokens: int
+    content: str  # Actual generated text
 
 
 def generate_deterministic_prompts(n: int, tokens: int, seed: int) -> list[str]:
@@ -53,6 +54,7 @@ async def send_chat_completion(
     first_token_time: float | None = None
     token_count = 0
     prompt_tokens = len(prompt) // 4  # Rough estimate
+    content_parts: list[str] = []
 
     async with session.post(
         f"{API_BASE}/v1/chat/completions",
@@ -72,10 +74,12 @@ async def send_chat_completion(
                     break
                 try:
                     chunk = json.loads(data)
-                    if chunk.get("choices", [{}])[0].get("delta", {}).get("content"):
+                    content = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
+                    if content:
                         if first_token_time is None:
                             first_token_time = time.perf_counter()
                         token_count += 1
+                        content_parts.append(content)
                 except json.JSONDecodeError:
                     pass
 
@@ -87,6 +91,7 @@ async def send_chat_completion(
         total_time_ms=(end_time - start_time) * 1000,
         token_count=token_count,
         prompt_tokens=prompt_tokens,
+        content="".join(content_parts),
     )
 
 
@@ -148,6 +153,14 @@ def print_results(results: list[RequestResult], scenario: str):
     print(f"  Wall clock time: {total_time:.1f} ms")
     print(f"  Throughput: {total_tokens / (total_time / 1000):.1f} tokens/sec")
     print(f"  Avg TTFT: {sum(r.time_to_first_token_ms for r in results) / len(results):.1f} ms")
+
+    print(f"\nGenerated content (first 200 chars each):")
+    print("-" * 60)
+    for r in results:
+        preview = r.content[:200].replace("\n", " ")
+        if len(r.content) > 200:
+            preview += "..."
+        print(f"[{r.request_id}] {preview}")
 
 
 async def main():
