@@ -4,7 +4,7 @@ import time
 from anyio import WouldBlock
 from mlx_lm.generate import BatchGenerator
 
-from exo.shared.types.api import ChatCompletionMessageText
+from exo.shared.types.api import ChatCompletionMessageText, FinishReason
 from exo.shared.types.chunks import TokenChunk
 from exo.shared.types.common import CommandId
 from exo.shared.types.events import (
@@ -40,7 +40,6 @@ from exo.shared.types.worker.runners import (
     RunnerWarmingUp,
 )
 from exo.utils.channels import ClosedResourceError, MpReceiver, MpSender
-from exo.worker.engines.mlx import TokenizerWrapper
 from exo.worker.engines.mlx.generator.generate import warmup_inference
 from exo.worker.engines.mlx.utils_mlx import (
     apply_chat_template,
@@ -76,6 +75,7 @@ def main(
         sampler = None
         group = None
         batch_gen: BatchGenerator | None = None
+        stop_tokens: set[int] | None = None
         pending_tasks: dict[int, tuple[CommandId, TaskId]] = {}
 
         current_status: RunnerStatus = RunnerIdle()
@@ -187,10 +187,10 @@ def main(
                             completion_batch_size = int(os.environ.get("EXO_COMPLETION_BATCH_SIZE", "8"))
 
                             # Get stop tokens from tokenizer for proper generation termination
-                            stop_tokens: set[int] | None = None
-                            assert isinstance(tokenizer, TokenizerWrapper)
-                            if tokenizer.eos_token_ids:
-                                stop_tokens = set(tokenizer.eos_token_ids)
+                            # Use duck typing - tokenizer may be from mlx_lm or our wrapper
+                            eos_ids: list[int] | None = getattr(tokenizer, "eos_token_ids", None)
+                            if eos_ids:
+                                stop_tokens = set(eos_ids)
 
                             batch_gen = BatchGenerator(
                                 model=model,
@@ -296,21 +296,40 @@ def main(
                             cmd_id, tsk_id = pending_tasks[response.uid]  # type: ignore
 
                             if shard_metadata.device_rank == 0 and tokenizer is not None:
-                                text = str(tokenizer.decode([response.token]))  # type: ignore
+                                # Don't decode EOS tokens - they produce garbage text
+                                token_id = int(response.token)  # type: ignore[arg-type]
+                                is_stop_token = stop_tokens and token_id in stop_tokens
+                                if is_stop_token:
+                                    text = ""
+                                else:
+                                    text = str(tokenizer.decode([token_id]))  # type: ignore[arg-type]
+
+                                # Determine finish_reason: use BatchGenerator's if set,
+                                # otherwise set "stop" when we hit a stop token
+                                batch_gen_finish = response.finish_reason  # type: ignore[reportUnknownMemberType]
+                                if batch_gen_finish is None and is_stop_token:
+                                    chunk_finish_reason: FinishReason | None = "stop"
+                                elif batch_gen_finish is not None:
+                                    chunk_finish_reason = batch_gen_finish  # type: ignore[assignment]
+                                else:
+                                    chunk_finish_reason = None
+
                                 event_sender.send(
                                     ChunkGenerated(
                                         command_id=cmd_id,
                                         chunk=TokenChunk(
-                                            idx=response.token,  # type: ignore
+                                            idx=token_id,
                                             model=shard_metadata.model_meta.model_id,
                                             text=text,
-                                            token_id=response.token,  # type: ignore
-                                            finish_reason=response.finish_reason,  # type: ignore
+                                            token_id=token_id,
+                                            finish_reason=chunk_finish_reason,  # type: ignore[reportUnknownArgumentType]
                                         ),
                                     )
                                 )
 
-                            if response.finish_reason is not None:  # type: ignore
+                            # Clean up when generation is complete
+                            is_complete = response.finish_reason is not None or (stop_tokens and int(response.token) in stop_tokens)  # type: ignore[arg-type]
+                            if is_complete:
                                 del pending_tasks[response.uid]  # type: ignore
                                 event_sender.send(
                                     TaskStatusUpdated(
