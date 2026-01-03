@@ -1,5 +1,5 @@
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterable
 from typing import cast
 
 import anyio
@@ -21,6 +21,7 @@ from openai_harmony import (  # pyright: ignore[reportMissingTypeStubs]
 )
 
 from exo.master.placement import place_instance as get_instance_placements
+from exo.master.reasoning_parsers import get_reasoning_parser
 from exo.master.tool_parsers import ToolCall, get_parser
 from exo.shared.apply import apply
 from exo.shared.election import ElectionMessage
@@ -79,6 +80,10 @@ def chunk_to_response(
     # Add tool calls if present
     if chunk.tool_calls:
         delta.tool_calls = tool_calls_to_response(chunk.tool_calls)
+
+    # Add reasoning content if present
+    if chunk.reasoning_content:
+        delta.reasoning_content = chunk.reasoning_content
 
     return ChatCompletionResponse(
         id=command_id,
@@ -402,7 +407,7 @@ class API:
             instance_id=instance_id,
         )
 
-    async def _process_gpt_oss(self, token_chunks: Receiver[TokenChunk]):
+    async def _process_gpt_oss(self, token_chunks: AsyncIterable[TokenChunk]):
         stream = StreamableParser(encoding, role=Role.ASSISTANT)
         thinking = False
 
@@ -431,7 +436,7 @@ class API:
 
     async def _process_tool_calls(
         self,
-        token_chunks: Receiver[TokenChunk],
+        token_chunks: AsyncIterable[TokenChunk],
         tool_format: str,
     ) -> AsyncGenerator[TokenChunk, None]:
         """Process token stream for tool calls.
@@ -481,6 +486,98 @@ class API:
         if buffering_tools and last_chunk:
             yield last_chunk.model_copy(update={"text": buffer})
 
+    async def _process_reasoning(
+        self,
+        token_chunks: AsyncIterable[TokenChunk],
+        reasoning_format: str,
+    ) -> AsyncGenerator[TokenChunk, None]:
+        """Process token stream to extract reasoning/thinking content.
+
+        Extracts <think>...</think> blocks and moves their content to
+        the reasoning_content field, stripping them from the main text.
+
+        Handles models where the chat template adds <think> prefix,
+        so the model output starts implicitly inside a reasoning block.
+        """
+        parser = get_reasoning_parser(reasoning_format)
+        if parser is None:
+            async for chunk in token_chunks:
+                yield chunk
+            return
+
+        buffer = ""
+        accumulated_reasoning = ""
+        # Assume we start in reasoning mode - chat templates often add <think> prefix
+        in_initial_reasoning = True
+        seen_end_tag = False
+
+        async for chunk in token_chunks:
+            buffer += chunk.text
+
+            # Extract reasoning blocks, assuming initial reasoning for first extraction
+            result = parser.extract_reasoning(buffer, assume_initial_reasoning=in_initial_reasoning)
+
+            # Check if we've now seen our first </think>
+            if in_initial_reasoning and result.reasoning:
+                seen_end_tag = True
+                in_initial_reasoning = False
+
+            # Accumulate reasoning content
+            if result.reasoning:
+                accumulated_reasoning += result.reasoning
+
+            # Update buffer with remaining content
+            buffer = result.content
+
+            # Decide what to yield based on current state
+            if seen_end_tag:
+                # We've exited initial reasoning - yield content if we have any
+                if buffer and not parser.is_in_reasoning(buffer):
+                    yield chunk.model_copy(
+                        update={
+                            "text": buffer,
+                            "reasoning_content": accumulated_reasoning if accumulated_reasoning else None,
+                        }
+                    )
+                    buffer = ""
+                    accumulated_reasoning = ""
+                elif accumulated_reasoning and not parser.is_in_reasoning(buffer):
+                    # We have reasoning to yield but no content yet
+                    yield chunk.model_copy(
+                        update={
+                            "text": "",
+                            "reasoning_content": accumulated_reasoning,
+                        }
+                    )
+                    accumulated_reasoning = ""
+                elif chunk.finish_reason is not None:
+                    # EOS token received - yield it to signal stream completion
+                    yield chunk.model_copy(
+                        update={
+                            "text": "",
+                            "reasoning_content": None,
+                        }
+                    )
+            else:
+                # Still in initial reasoning - yield reasoning chunks to keep stream alive
+                # This prevents clients from timing out during long thinking phases
+                yield chunk.model_copy(
+                    update={
+                        "text": "",
+                        "reasoning_content": chunk.text,
+                    }
+                )
+
+        # Yield any remaining buffer at end of stream
+        if buffer or accumulated_reasoning:
+            yield TokenChunk(
+                idx=0,
+                model=ModelId(""),
+                text=buffer,
+                token_id=0,
+                reasoning_content=accumulated_reasoning if accumulated_reasoning else None,
+            )
+
     async def _chat_chunk_stream(
         self, command_id: CommandId, parse_gpt_oss: bool, model_meta: ModelMetadata | None = None
     ) -> AsyncGenerator[TokenChunk, None]:
@@ -497,6 +594,10 @@ class API:
                 # Layer 2: Tool call parsing
                 if model_meta and model_meta.tool_format:
                     token_chunks = self._process_tool_calls(token_chunks, model_meta.tool_format)
+
+                # Layer 3: Reasoning content extraction
+                if model_meta and model_meta.reasoning_format:
+                    token_chunks = self._process_reasoning(token_chunks, model_meta.reasoning_format)
 
                 async for chunk in token_chunks:
                     yield chunk

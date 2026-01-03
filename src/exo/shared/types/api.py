@@ -61,6 +61,7 @@ class ChatCompletionMessage(BaseModel):
         str | ChatCompletionMessageText | list[ChatCompletionMessageText] | None
     ) = None
     thinking: str | None = None  # Added for GPT-OSS harmony format support
+    reasoning_content: str | None = None  # Extracted <think> content for reasoning models
     name: str | None = None
     tool_calls: list[ToolCallObject] | None = None
     tool_call_id: str | None = None

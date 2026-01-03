@@ -22,6 +22,7 @@ class TokenChunk(BaseChunk):
     token_id: int
     finish_reason: FinishReason | None = None
     tool_calls: list[Any] | None = None  # list[ToolCall] at runtime, Any to avoid circular import
+    reasoning_content: str | None = None  # Extracted thinking/reasoning content
 
 
 class ImageChunk(BaseChunk):

@@ -540,6 +540,7 @@ MODEL_CARDS: dict[str, ModelCard] = {
             hidden_size=3072,
             supports_tensor=True,
             tool_format="minimax",
+            reasoning_format="minimax",
         ),
     ),
     # Needs to be quantized g32 or g16.

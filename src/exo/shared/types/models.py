@@ -17,3 +17,4 @@ class ModelMetadata(CamelCaseModel):
     hidden_size: PositiveInt
     supports_tensor: bool
     tool_format: str | None = None
+    reasoning_format: str | None = None
